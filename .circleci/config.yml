@@ -38,6 +38,14 @@ jobs:
           steps:
             - run:
                 name: Test
+                # TestProxyAccess.proxyServerTest needs Basic auth for proxy tunneling.
+                # The JDK reads jdk.http.auth.tunneling.disabledSchemes only once, when
+                # HttpURLConnection is first used, and the tests share one JVM
+                # (forkCount=0). Setting it in the test only works if that test runs
+                # first, which depends on the file system order (it did not on the SDP
+                # runner). Set it at JVM start instead.
+                environment:
+                  MAVEN_OPTS: -Djdk.http.auth.tunneling.disabledSchemes=
                 command: mvn test -Dtd.client.endpoint=api-staging.treasuredata.com
       - maven/process_test_results
       - store_artifacts:
