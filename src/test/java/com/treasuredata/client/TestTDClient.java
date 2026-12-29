@@ -1354,16 +1354,24 @@ public class TestTDClient
     @Test
     public void getSavedQueryHistory()
     {
+        // The account is shared with other CI jobs. The temporary queries that the tests above create and delete
+        // (newTemporaryName("td_client_test")) can be deleted by another job between the list and history calls.
         List<TDSavedQuery> allQueries = client.listSavedQueries();
         List<TDSavedQuery> queries = allQueries.stream()
+                .filter(query -> !query.getName().startsWith("td_client_test_"))
                 .limit(10)
                 .collect(Collectors.toList());
 
         for (TDSavedQuery query : queries) {
-            TDSavedQueryHistory firstPage = client.getSavedQueryHistory(query.getName());
-            logger.info("count: {}, from: {}, to: {}, jobs: {}", firstPage.getCount(), firstPage.getFrom(), firstPage.getTo(), firstPage.getHistory().size());
-            TDSavedQueryHistory secondPage = client.getSavedQueryHistory(query.getName(), firstPage.getTo().get(), firstPage.getTo().get() + 20L);
-            logger.info("count: {}, from: {}, to: {}, jobs: {}", secondPage.getCount(), secondPage.getFrom(), secondPage.getTo(), secondPage.getHistory().size());
+            try {
+                TDSavedQueryHistory firstPage = client.getSavedQueryHistory(query.getName());
+                logger.info("count: {}, from: {}, to: {}, jobs: {}", firstPage.getCount(), firstPage.getFrom(), firstPage.getTo(), firstPage.getHistory().size());
+                TDSavedQueryHistory secondPage = client.getSavedQueryHistory(query.getName(), firstPage.getTo().get(), firstPage.getTo().get() + 20L);
+                logger.info("count: {}, from: {}, to: {}, jobs: {}", secondPage.getCount(), secondPage.getFrom(), secondPage.getTo(), secondPage.getHistory().size());
+            }
+            catch (TDClientHttpNotFoundException e) {
+                logger.info("saved query {} was deleted during the test", query.getName());
+            }
         }
     }
 
