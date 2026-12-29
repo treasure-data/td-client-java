@@ -51,6 +51,7 @@ import com.treasuredata.client.model.TDTable;
 import com.treasuredata.client.model.TDTableDistribution;
 import com.treasuredata.client.model.TDUser;
 import com.treasuredata.client.model.TDUserList;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -1098,6 +1099,41 @@ public class TestTDClient
     }
 
     @Test
+    public void testBulkImportSessionIsolation()
+            throws Exception
+    {
+        client = mockClient();
+        server.setDispatcher(new Dispatcher()
+        {
+            @Override
+            public MockResponse dispatch(RecordedRequest request)
+            {
+                if (request.getPath().startsWith("/v3/bulk_import/create/")) {
+                    return new MockResponse().setResponseCode(409).setBody("{\"message\":\"Name has already been taken\"}");
+                }
+                return new MockResponse().setBody("{}");
+            }
+        });
+
+        for (int i = 0; i < 2; i++) {
+            assertThrows(TDClientHttpConflictException.class, this::testBulkImport);
+        }
+
+        // Each attempt deletes and creates a table, then tries to create a session. A conflicting session is not ours to delete.
+        assertEquals(6, server.getRequestCount());
+        Set<String> sessionNames = new HashSet<>();
+        for (int i = 0; i < 6; i++) {
+            RecordedRequest request = server.takeRequest(1, TimeUnit.SECONDS);
+            assertTrue(request != null);
+            assertFalse(request.getPath().startsWith("/v3/bulk_import/delete/"));
+            if (request.getPath().startsWith("/v3/bulk_import/create/")) {
+                assertTrue(sessionNames.add(request.getPath().split("/")[4]), "Bulk import sessions must have unique names");
+            }
+        }
+        assertEquals(2, sessionNames.size());
+    }
+
+    @Test
     public void testBulkImport()
             throws Exception
     {
@@ -1107,11 +1143,9 @@ public class TestTDClient
 
         final int numRowsInPart = 10;
         final int numParts = 3;
-        String dateStr = new SimpleDateFormat("yyyyMMddhhmmss").format(new Date());
-        final String session = "td-client-java-test-session-" + dateStr;
+        final String session = "td-client-java-test-session-" + UUID.randomUUID();
+        client.createBulkImportSession(session, SAMPLE_DB, bulkImportTable);
         try {
-            client.createBulkImportSession(session, SAMPLE_DB, bulkImportTable);
-
             List<TDBulkImportSession> sessionList = client.listBulkImportSessions();
             TDBulkImportSession foundInList = sessionList.stream().filter(input -> {
                 return input.getName().equals(session);
