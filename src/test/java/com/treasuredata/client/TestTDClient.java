@@ -131,6 +131,10 @@ public class TestTDClient
         SAMPLE_DB = "_tdclient_test" + System.getProperty("java.version").replaceAll("\\.", "_");
     }
 
+    // The staging sample tables are shared and can gain columns, so assert required columns instead of an exact count.
+    private static final List<String> NASDAQ_REQUIRED_COLUMNS = Arrays.asList("symbol", "open", "close", "volume");
+    private static final List<String> WWW_ACCESS_REQUIRED_COLUMNS = Arrays.asList("host", "path", "method", "code");
+
     private TDClient client;
 
     private MockWebServer server;
@@ -235,6 +239,13 @@ public class TestTDClient
         logger.trace(detailedDbListStr);
     }
 
+    private static void assertHasColumns(TDTable table, List<String> requiredColumns)
+    {
+        List<String> actualColumns = table.getColumns().stream().map(TDColumn::getName).collect(Collectors.toList());
+        assertTrue(actualColumns.containsAll(requiredColumns),
+                () -> String.format("%s is missing required columns %s; actual columns: %s", table.getName(), requiredColumns, actualColumns));
+    }
+
     @Test
     public void showTables()
             throws Exception
@@ -243,11 +254,25 @@ public class TestTDClient
 
         // nasdaq
         table = client.showTable("sample_datasets", "nasdaq");
-        assertEquals(6, table.getColumns().size());
+        assertHasColumns(table, NASDAQ_REQUIRED_COLUMNS);
 
         // www_access
         table = client.showTable("sample_datasets", "www_access");
-        assertEquals(8, table.getColumns().size());
+        assertHasColumns(table, WWW_ACCESS_REQUIRED_COLUMNS);
+    }
+
+    @Test
+    public void showTableParsesExactColumns()
+            throws Exception
+    {
+        // Deterministic check of the schema parser, independent of the staging sample tables.
+        String schema = "[[\"symbol\",\"string\"],[\"open\",\"double\"],[\"high\",\"double\"],[\"low\",\"double\"],[\"close\",\"double\"],[\"volume\",\"long\"]]";
+        client = mockClient();
+        server.enqueue(new MockResponse().setBody(String.format("{\"id\":\"1\",\"name\":\"nasdaq\",\"type\":\"log\",\"schema\":%s}", objectMapper.writeValueAsString(schema))));
+
+        TDTable table = client.showTable("sample_datasets", "nasdaq");
+        assertEquals(6, table.getColumns().size());
+        assertHasColumns(table, NASDAQ_REQUIRED_COLUMNS);
     }
 
     @Test
@@ -268,10 +293,10 @@ public class TestTDClient
             logger.info("created at: " + t.getCreatedAt());
             logger.info("updated at: " + t.getUpdatedAt());
             if (t.getName().equals("nasdaq")) {
-                assertEquals(6, t.getColumns().size());
+                assertHasColumns(t, NASDAQ_REQUIRED_COLUMNS);
             }
             else if (t.getName().equals("www_access")) {
-                assertEquals(8, t.getColumns().size());
+                assertHasColumns(t, WWW_ACCESS_REQUIRED_COLUMNS);
             }
             // To use equals and hashCode
             tableSet.add(t);
