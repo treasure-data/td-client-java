@@ -51,6 +51,7 @@ import com.treasuredata.client.model.TDTable;
 import com.treasuredata.client.model.TDTableDistribution;
 import com.treasuredata.client.model.TDUser;
 import com.treasuredata.client.model.TDUserList;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -130,6 +131,10 @@ public class TestTDClient
     static {
         SAMPLE_DB = "_tdclient_test" + System.getProperty("java.version").replaceAll("\\.", "_");
     }
+
+    // The staging sample tables are shared and can gain columns, so assert required columns instead of an exact count.
+    private static final List<String> NASDAQ_REQUIRED_COLUMNS = Arrays.asList("symbol", "open", "close", "volume");
+    private static final List<String> WWW_ACCESS_REQUIRED_COLUMNS = Arrays.asList("host", "path", "method", "code");
 
     private TDClient client;
 
@@ -235,6 +240,13 @@ public class TestTDClient
         logger.trace(detailedDbListStr);
     }
 
+    private static void assertHasColumns(TDTable table, List<String> requiredColumns)
+    {
+        List<String> actualColumns = table.getColumns().stream().map(TDColumn::getName).collect(Collectors.toList());
+        assertTrue(actualColumns.containsAll(requiredColumns),
+                () -> String.format("%s is missing required columns %s; actual columns: %s", table.getName(), requiredColumns, actualColumns));
+    }
+
     @Test
     public void showTables()
             throws Exception
@@ -243,11 +255,25 @@ public class TestTDClient
 
         // nasdaq
         table = client.showTable("sample_datasets", "nasdaq");
-        assertEquals(6, table.getColumns().size());
+        assertHasColumns(table, NASDAQ_REQUIRED_COLUMNS);
 
         // www_access
         table = client.showTable("sample_datasets", "www_access");
-        assertEquals(8, table.getColumns().size());
+        assertHasColumns(table, WWW_ACCESS_REQUIRED_COLUMNS);
+    }
+
+    @Test
+    public void showTableParsesExactColumns()
+            throws Exception
+    {
+        // Deterministic check of the schema parser, independent of the staging sample tables.
+        String schema = "[[\"symbol\",\"string\"],[\"open\",\"double\"],[\"high\",\"double\"],[\"low\",\"double\"],[\"close\",\"double\"],[\"volume\",\"long\"]]";
+        client = mockClient();
+        server.enqueue(new MockResponse().setBody(String.format("{\"id\":\"1\",\"name\":\"nasdaq\",\"type\":\"log\",\"schema\":%s}", objectMapper.writeValueAsString(schema))));
+
+        TDTable table = client.showTable("sample_datasets", "nasdaq");
+        assertEquals(6, table.getColumns().size());
+        assertHasColumns(table, NASDAQ_REQUIRED_COLUMNS);
     }
 
     @Test
@@ -268,10 +294,10 @@ public class TestTDClient
             logger.info("created at: " + t.getCreatedAt());
             logger.info("updated at: " + t.getUpdatedAt());
             if (t.getName().equals("nasdaq")) {
-                assertEquals(6, t.getColumns().size());
+                assertHasColumns(t, NASDAQ_REQUIRED_COLUMNS);
             }
             else if (t.getName().equals("www_access")) {
-                assertEquals(8, t.getColumns().size());
+                assertHasColumns(t, WWW_ACCESS_REQUIRED_COLUMNS);
             }
             // To use equals and hashCode
             tableSet.add(t);
@@ -1073,6 +1099,41 @@ public class TestTDClient
     }
 
     @Test
+    public void testBulkImportSessionIsolation()
+            throws Exception
+    {
+        client = mockClient();
+        server.setDispatcher(new Dispatcher()
+        {
+            @Override
+            public MockResponse dispatch(RecordedRequest request)
+            {
+                if (request.getPath().startsWith("/v3/bulk_import/create/")) {
+                    return new MockResponse().setResponseCode(409).setBody("{\"message\":\"Name has already been taken\"}");
+                }
+                return new MockResponse().setBody("{}");
+            }
+        });
+
+        for (int i = 0; i < 2; i++) {
+            assertThrows(TDClientHttpConflictException.class, this::testBulkImport);
+        }
+
+        // Each attempt deletes and creates a table, then tries to create a session. A conflicting session is not ours to delete.
+        assertEquals(6, server.getRequestCount());
+        Set<String> sessionNames = new HashSet<>();
+        for (int i = 0; i < 6; i++) {
+            RecordedRequest request = server.takeRequest(1, TimeUnit.SECONDS);
+            assertTrue(request != null);
+            assertFalse(request.getPath().startsWith("/v3/bulk_import/delete/"));
+            if (request.getPath().startsWith("/v3/bulk_import/create/")) {
+                assertTrue(sessionNames.add(request.getPath().split("/")[4]), "Bulk import sessions must have unique names");
+            }
+        }
+        assertEquals(2, sessionNames.size());
+    }
+
+    @Test
     public void testBulkImport()
             throws Exception
     {
@@ -1082,11 +1143,9 @@ public class TestTDClient
 
         final int numRowsInPart = 10;
         final int numParts = 3;
-        String dateStr = new SimpleDateFormat("yyyyMMddhhmmss").format(new Date());
-        final String session = "td-client-java-test-session-" + dateStr;
+        final String session = "td-client-java-test-session-" + UUID.randomUUID();
+        client.createBulkImportSession(session, SAMPLE_DB, bulkImportTable);
         try {
-            client.createBulkImportSession(session, SAMPLE_DB, bulkImportTable);
-
             List<TDBulkImportSession> sessionList = client.listBulkImportSessions();
             TDBulkImportSession foundInList = sessionList.stream().filter(input -> {
                 return input.getName().equals(session);
@@ -1329,16 +1388,24 @@ public class TestTDClient
     @Test
     public void getSavedQueryHistory()
     {
+        // The account is shared with other CI jobs. The temporary queries that the tests above create and delete
+        // (newTemporaryName("td_client_test")) can be deleted by another job between the list and history calls.
         List<TDSavedQuery> allQueries = client.listSavedQueries();
         List<TDSavedQuery> queries = allQueries.stream()
+                .filter(query -> !query.getName().startsWith("td_client_test_"))
                 .limit(10)
                 .collect(Collectors.toList());
 
         for (TDSavedQuery query : queries) {
-            TDSavedQueryHistory firstPage = client.getSavedQueryHistory(query.getName());
-            logger.info("count: {}, from: {}, to: {}, jobs: {}", firstPage.getCount(), firstPage.getFrom(), firstPage.getTo(), firstPage.getHistory().size());
-            TDSavedQueryHistory secondPage = client.getSavedQueryHistory(query.getName(), firstPage.getTo().get(), firstPage.getTo().get() + 20L);
-            logger.info("count: {}, from: {}, to: {}, jobs: {}", secondPage.getCount(), secondPage.getFrom(), secondPage.getTo(), secondPage.getHistory().size());
+            try {
+                TDSavedQueryHistory firstPage = client.getSavedQueryHistory(query.getName());
+                logger.info("count: {}, from: {}, to: {}, jobs: {}", firstPage.getCount(), firstPage.getFrom(), firstPage.getTo(), firstPage.getHistory().size());
+                TDSavedQueryHistory secondPage = client.getSavedQueryHistory(query.getName(), firstPage.getTo().get(), firstPage.getTo().get() + 20L);
+                logger.info("count: {}, from: {}, to: {}, jobs: {}", secondPage.getCount(), secondPage.getFrom(), secondPage.getTo(), secondPage.getHistory().size());
+            }
+            catch (TDClientHttpNotFoundException e) {
+                logger.info("saved query {} was deleted during the test", query.getName());
+            }
         }
     }
 
